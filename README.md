@@ -119,6 +119,27 @@ flowchart LR
 
 ---
 
+## Important Warning & Disclaimer
+
+> [!WARNING]
+> **Read before using in production:**
+> - **Unofficial Session Risk (`baileys`):** Linking a personal WhatsApp number via pairing code uses the unofficial WhatsApp Web protocol. Sending high volumes of OTPs to unknown numbers can trigger **temporary or permanent account bans**. Always use a **dedicated secondary number** for testing/self-hosting.
+> - **Production Recommendation:** For real apps and high-volume traffic, switch to the **Official Meta WhatsApp Business Cloud API** (`WHATSAPP_PROVIDER=meta` in `.env`).
+> - **Security Responsibility:** Keep your `wa_live_...` API keys strictly on your backend server using environment variables. Never embed API keys inside public websites, React bundles, or Android APKs.
+> - **Educational / Developer Tool:** This project is provided under the MIT License for legitimate verification workflows only. Do not use it for spam or unsolicited messaging.
+
+---
+
+## What You Need (Prerequisites)
+
+- **Node.js `20+`** and **`pnpm`**
+- **One of the following WhatsApp providers:**
+  - **Option A — Baileys (Free / Quick Setup):** A dedicated WhatsApp phone number (linked via an 8-digit pairing code directly inside the dashboard)
+  - **Option B — Official Meta Cloud API (Production):** A Meta Business account, Phone Number ID, Permanent Access Token, and an approved Authentication template
+- **Hosting (Optional):** Local PC / Termux, any Linux VPS, or **Render** (`render.yaml` included)
+
+---
+
 ## Quick Start
 
 ```bash
