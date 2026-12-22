@@ -1,5 +1,5 @@
 {
-  "name": "wa-otp-gateway",
+  "name": "openwa-otp",
   "version": "1.0.0",
   "description": "Open-source WhatsApp OTP Gateway using the Official Meta WhatsApp Cloud API",
   "type": "module",
