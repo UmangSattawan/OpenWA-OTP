@@ -4,6 +4,8 @@ import {
   BookOpen,
   KeyRound,
   LayoutGrid,
+  Lock,
+  LogOut,
   Plus,
   RefreshCw,
   Send,
@@ -13,9 +15,8 @@ import {
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { AppEditorModal } from './components/AppEditorModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
-import { Modal } from './components/Modal';
 import { Toast } from './components/Toast';
-import { ApiError, apiRequest, setStoredAdminPassword } from './lib/api';
+import { ApiError, apiRequest, setAdminToken } from './lib/api';
 import { TEMPLATE_PRESETS, cn } from './lib/utils';
 import { AppsView } from './views/AppsView';
 import { DocsView } from './views/DocsView';
@@ -25,8 +26,12 @@ import { TestConsoleView } from './views/TestConsoleView';
 import type {
   ActivityLog,
   AppPayload,
+  AuthStatusResponse,
+  GatewaySettings,
   OtpApp,
   OverviewResponse,
+  SenderInfo,
+  SenderPoolSnapshot,
   SummaryStats,
   ViewId,
   WhatsAppStatus,
@@ -43,21 +48,21 @@ const NAV_ITEMS: Array<{
     id: 'overview',
     label: 'Overview',
     shortLabel: 'Home',
-    subtitle: 'Gateway health, metrics & delivery logs',
+    subtitle: 'Pool health, metrics & delivery logs',
     icon: LayoutGrid,
   },
   {
     id: 'auth',
-    label: 'Sender Auth',
-    shortLabel: 'Auth',
-    subtitle: 'Pair your WhatsApp sender number',
+    label: 'Senders',
+    shortLabel: 'Senders',
+    subtitle: 'Multi-number pool, rotation & anti-ban rules',
     icon: Smartphone,
   },
   {
     id: 'apps',
     label: 'Apps & Keys',
     shortLabel: 'Apps',
-    subtitle: 'Custom endpoints & API key protection',
+    subtitle: 'Custom endpoints & SHA-256 API keys',
     icon: KeyRound,
   },
   {
@@ -75,6 +80,28 @@ const NAV_ITEMS: Array<{
     icon: BookOpen,
   },
 ];
+
+const DEFAULT_SETTINGS: GatewaySettings = {
+  ipAllowlistEnabled: false,
+  ipAllowlist: [],
+  spintaxEnabled: true,
+  recipientCooldownSeconds: 60,
+  minDelayMs: 2500,
+  maxDelayMs: 7500,
+  maxPerHour: 30,
+  dailyCap: 150,
+};
+
+const EMPTY_POOL: SenderPoolSnapshot = {
+  provider: 'baileys',
+  ready: false,
+  activeCount: 0,
+  cooldownCount: 0,
+  bannedCount: 0,
+  totalCount: 0,
+  rotationMode: 'lru-round-robin',
+  senders: [],
+};
 
 interface KeyModalState {
   open: boolean;
@@ -94,6 +121,14 @@ interface ConfirmState {
 }
 
 export default function App() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [productionMissingPassword, setProductionMissingPassword] = useState(false);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState('');
+
   const [view, setView] = useState<ViewId>('overview');
   const [loading, setLoading] = useState(true);
   const [baseUrl, setBaseUrl] = useState(window.location.origin);
@@ -102,9 +137,18 @@ export default function App() {
     provider: 'baileys',
     status: 'disconnected',
     ready: false,
+    activeCount: 0,
+    totalCount: 0,
+    cooldownCount: 0,
+    bannedCount: 0,
+    rotationMode: 'lru-round-robin',
   });
+  const [pool, setPool] = useState<SenderPoolSnapshot>(EMPTY_POOL);
+  const [settings, setSettings] = useState<GatewaySettings>(DEFAULT_SETTINGS);
   const [stats, setStats] = useState<SummaryStats>({
     appsCount: 0,
+    sendersTotal: 0,
+    sendersActive: 0,
     sent: 0,
     verified: 0,
     failed: 0,
@@ -134,12 +178,6 @@ export default function App() {
   });
   const [confirmBusy, setConfirmBusy] = useState(false);
 
-  // Admin Password Gate
-  const [passwordOpen, setPasswordOpen] = useState(false);
-  const [passwordValue, setPasswordValue] = useState('');
-  const [passwordError, setPasswordError] = useState('');
-
-  // Toast
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -147,60 +185,118 @@ export default function App() {
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2200);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2400);
   }, []);
 
-  const loadOverview = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const data = await apiRequest<OverviewResponse>('/api/admin/overview');
-      setBaseUrl(data.baseUrl || window.location.origin);
-      setDefaultTemplate(data.defaultTemplate || TEMPLATE_PRESETS.clean);
-      setWhatsapp(data.whatsapp);
-      setStats(data.stats);
-      setApps(data.apps || []);
-      setLogs(data.logs || []);
-      setPasswordOpen(false);
-    } catch (err) {
-      if (err instanceof ApiError && err.authRequired) {
-        setPasswordOpen(true);
-      } else if (!silent) {
-        showToast(err instanceof Error ? err.message : 'Failed to load dashboard');
+  const loadOverview = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const data = await apiRequest<OverviewResponse>('/api/admin/overview');
+        setBaseUrl(data.baseUrl || window.location.origin);
+        setDefaultTemplate(data.defaultTemplate || TEMPLATE_PRESETS.clean);
+        setWhatsapp(data.whatsapp);
+        setPool(data.pool || EMPTY_POOL);
+        setSettings(data.settings || DEFAULT_SETTINGS);
+        setStats(data.stats);
+        setApps(data.apps || []);
+        setLogs(data.logs || []);
+        setAuthRequired(Boolean(data.passwordProtected));
+        setAuthenticated(true);
+      } catch (err) {
+        if (err instanceof ApiError && err.authRequired) {
+          setAuthRequired(true);
+          setAuthenticated(false);
+          setProductionMissingPassword(err.productionMissingPassword);
+        } else if (!silent) {
+          showToast(err instanceof Error ? err.message : 'Failed to load dashboard');
+        }
+      } finally {
+        setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [showToast]);
+    },
+    [showToast]
+  );
 
+  // Initial auth check
   useEffect(() => {
-    loadOverview();
+    (async () => {
+      try {
+        const status = await apiRequest<AuthStatusResponse>('/api/admin/auth/status');
+        setAuthRequired(status.required);
+        setAuthenticated(status.authenticated);
+        setProductionMissingPassword(status.productionMissingPassword);
+        if (status.authenticated) {
+          await loadOverview();
+        }
+      } catch {
+        setLoginError('Unable to reach gateway backend.');
+      } finally {
+        setAuthChecking(false);
+      }
+    })();
   }, [loadOverview]);
 
-  // Poll WhatsApp status while pairing or connecting
+  // Poll senders while any sender is awaiting pairing code or connecting
   useEffect(() => {
-    const shouldPoll =
-      whatsapp.status === 'awaiting_code' || whatsapp.status === 'connecting';
+    if (!authenticated) return;
+    const shouldPoll = pool.senders.some(
+      (s) => s.status === 'awaiting_code' || s.status === 'connecting'
+    );
     if (!shouldPoll) return;
 
     const timer = window.setInterval(async () => {
       try {
-        const res = await apiRequest<{ ok: boolean; whatsapp: WhatsAppStatus }>(
-          '/api/admin/whatsapp/status'
-        );
-        setWhatsapp((prev) => {
-          if (!prev.ready && res.whatsapp.ready) {
-            showToast('WhatsApp sender connected');
-            loadOverview(true);
-          }
-          return res.whatsapp;
-        });
+        const res = await apiRequest<{
+          ok: boolean;
+          pool: SenderPoolSnapshot;
+          whatsapp: WhatsAppStatus;
+        }>('/api/admin/senders');
+        const prevActive = pool.activeCount;
+        setPool(res.pool);
+        setWhatsapp(res.whatsapp);
+        if (res.pool.activeCount > prevActive) {
+          showToast('WhatsApp sender connected');
+          loadOverview(true);
+        }
       } catch {
-        // ignore transient errors
+        // ignore transient poll failures
       }
     }, 2500);
 
     return () => window.clearInterval(timer);
-  }, [whatsapp.status, loadOverview, showToast]);
+  }, [authenticated, pool.senders, pool.activeCount, loadOverview, showToast]);
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setLoginError('');
+    setLoginBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; token?: string }>('/api/admin/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ password: passwordInput }),
+      });
+      if (res.token) setAdminToken(res.token);
+      setPasswordInput('');
+      setAuthenticated(true);
+      await loadOverview();
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Login failed.');
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiRequest('/api/admin/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore logout network error
+    }
+    setAdminToken('');
+    setAuthenticated(false);
+    showToast('Signed out');
+  };
 
   const navigate = useCallback((next: ViewId) => {
     setView(next);
@@ -209,11 +305,6 @@ export default function App() {
 
   const handleOpenCreate = () => {
     setEditingApp(null);
-    setEditorOpen(true);
-  };
-
-  const handleOpenEdit = (app: OtpApp) => {
-    setEditingApp(app);
     setEditorOpen(true);
   };
 
@@ -246,35 +337,91 @@ export default function App() {
     }
   };
 
-  const handlePair = async (phone: string) => {
-    const res = await apiRequest<{ ok: boolean; whatsapp: WhatsAppStatus }>(
-      '/api/admin/whatsapp/pair',
-      {
-        method: 'POST',
-        body: JSON.stringify({ phone }),
-      }
-    );
+  const handleAddSender = async (label: string, phone: string) => {
+    const res = await apiRequest<{
+      ok: boolean;
+      pool: SenderPoolSnapshot;
+      whatsapp: WhatsAppStatus;
+    }>('/api/admin/senders', {
+      method: 'POST',
+      body: JSON.stringify({ label, phone }),
+    });
+    setPool(res.pool);
     setWhatsapp(res.whatsapp);
     showToast('Pairing code generated');
   };
 
-  const handleRequestDisconnect = () => {
+  const handleRepairSender = async (senderId: string, phone: string) => {
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        pool: SenderPoolSnapshot;
+        whatsapp: WhatsAppStatus;
+      }>(`/api/admin/senders/${senderId}/pair`, {
+        method: 'POST',
+        body: JSON.stringify({ phone }),
+      });
+      setPool(res.pool);
+      setWhatsapp(res.whatsapp);
+      showToast('New pairing code ready');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to re-pair');
+    }
+  };
+
+  const handleTogglePause = async (sender: SenderInfo) => {
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        pool: SenderPoolSnapshot;
+        whatsapp: WhatsAppStatus;
+      }>(`/api/admin/senders/${sender.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ paused: !sender.paused }),
+      });
+      setPool(res.pool);
+      setWhatsapp(res.whatsapp);
+      showToast(sender.paused ? `${sender.label} resumed` : `${sender.label} paused`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update sender');
+    }
+  };
+
+  const handleRequestDeleteSender = (sender: SenderInfo) => {
     setConfirmState({
       open: true,
-      title: 'Disconnect WhatsApp sender?',
-      description:
-        'This logs out the linked WhatsApp session and clears local auth files. You will need a new pairing code to reconnect.',
-      confirmLabel: 'Disconnect',
+      title: `Remove ${sender.label}?`,
+      description: 'Logs out this WhatsApp sender session and removes its local auth directory.',
+      confirmLabel: 'Remove Sender',
       tone: 'danger',
       action: async () => {
-        const res = await apiRequest<{ ok: boolean; whatsapp: WhatsAppStatus }>(
-          '/api/admin/whatsapp/disconnect',
-          { method: 'POST' }
-        );
+        const res = await apiRequest<{
+          ok: boolean;
+          pool: SenderPoolSnapshot;
+          whatsapp: WhatsAppStatus;
+        }>(`/api/admin/senders/${sender.id}`, { method: 'DELETE' });
+        setPool(res.pool);
         setWhatsapp(res.whatsapp);
-        showToast('WhatsApp disconnected');
+        showToast('Sender removed');
       },
     });
+  };
+
+  const handleSaveSettings = async (patch: Partial<GatewaySettings>) => {
+    try {
+      const res = await apiRequest<{ ok: boolean; settings: GatewaySettings }>(
+        '/api/admin/settings',
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }
+      );
+      setSettings(res.settings);
+      showToast('Security settings saved');
+      loadOverview(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save settings');
+    }
   };
 
   const handleRotateKey = (app: OtpApp) => {
@@ -330,28 +477,86 @@ export default function App() {
     }
   };
 
-  const handleUnlock = async (e: FormEvent) => {
-    e.preventDefault();
-    setPasswordError('');
-    try {
-      await apiRequest<OverviewResponse>('/api/admin/overview', {}, passwordValue);
-      setStoredAdminPassword(passwordValue);
-      setPasswordOpen(false);
-      await loadOverview();
-    } catch (err) {
-      setPasswordError(err instanceof Error ? err.message : 'Incorrect password');
-    }
-  };
+  // Loading auth state
+  if (authChecking) {
+    return (
+      <div className="grid h-dvh w-full place-items-center bg-[#f6f7f9]">
+        <div className="text-[13.5px] font-medium text-zinc-500">Checking session…</div>
+      </div>
+    );
+  }
+
+  // Strict Admin Login Screen (never exposes dashboard before JWT auth)
+  if (!authenticated) {
+    return (
+      <div className="grid h-dvh w-full place-items-center bg-[#f6f7f9] p-4">
+        <div className="w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-6 shadow-sm">
+          <div className="flex items-center gap-3">
+            <div className="grid size-10 place-items-center rounded-xl bg-emerald-600 text-white">
+              <Lock className="size-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h1 className="m-0 text-[18px] font-bold text-zinc-900">OpenWA-OTP</h1>
+              <p className="m-0 text-[12.5px] text-zinc-500">Protected Admin Console</p>
+            </div>
+          </div>
+
+          {productionMissingPassword ? (
+            <p className="mt-5 rounded-xl border border-red-200 bg-red-50 p-3 text-[13px] font-medium text-red-700">
+              Server misconfigured: set <span className="font-mono">ADMIN_PASSWORD</span> in your
+              environment variables to unlock the admin panel.
+            </p>
+          ) : (
+            <form onSubmit={handleLogin} className="mt-5 flex flex-col gap-3.5">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="admin-pw" className="text-[12.5px] font-semibold text-zinc-700">
+                  Admin Password
+                </label>
+                <input
+                  id="admin-pw"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="Enter ADMIN_PASSWORD"
+                  className="w-full rounded-lg border border-zinc-300 bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/15"
+                />
+              </div>
+
+              <motion.button
+                whileTap={{ scale: 0.98 }}
+                type="submit"
+                disabled={loginBusy}
+                className="w-full rounded-lg bg-emerald-600 px-4 py-2.5 text-[14px] font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-55"
+              >
+                {loginBusy ? 'Signing in…' : 'Sign In'}
+              </motion.button>
+
+              {loginError && (
+                <p
+                  role="alert"
+                  className="m-0 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] font-medium text-red-700"
+                >
+                  {loginError}
+                </p>
+              )}
+            </form>
+          )}
+        </div>
+        <Toast message={toast} />
+      </div>
+    );
+  }
 
   const activeNav = NAV_ITEMS.find((n) => n.id === view) || NAV_ITEMS[0];
-  const waReady = whatsapp.ready && whatsapp.status === 'connected';
-  const waStatusLabel = waReady
-    ? whatsapp.user?.phone || 'Connected'
-    : whatsapp.status === 'awaiting_code'
-      ? 'Pairing…'
-      : whatsapp.status === 'connecting'
-        ? 'Connecting'
-        : 'Not linked';
+  const waReady = whatsapp.ready;
+  const waLabel =
+    whatsapp.provider === 'meta'
+      ? 'Meta API'
+      : waReady
+        ? `${whatsapp.activeCount}/${whatsapp.totalCount} online`
+        : 'No sender';
 
   return (
     <div className="grid h-dvh w-full overflow-hidden bg-[#f6f7f9] md:grid-cols-[248px_minmax(0,1fr)]">
@@ -362,7 +567,7 @@ export default function App() {
             <ShieldCheck className="size-4" aria-hidden="true" />
           </div>
           <div className="min-w-0">
-            <div className="text-[14.5px] font-bold leading-tight text-zinc-900">WA OTP</div>
+            <div className="text-[14.5px] font-bold leading-tight text-zinc-900">OpenWA-OTP</div>
             <div className="text-[11px] text-zinc-500">Gateway Console</div>
           </div>
         </div>
@@ -378,14 +583,16 @@ export default function App() {
                 onClick={() => navigate(item.id)}
                 className={cn(
                   'relative flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13.5px] font-medium transition-colors active:scale-[0.98]',
-                  active ? 'text-emerald-800 font-semibold' : 'text-zinc-600 hover:bg-zinc-100/70 hover:text-zinc-900'
+                  active
+                    ? 'font-semibold text-emerald-800'
+                    : 'text-zinc-600 hover:bg-zinc-100/70 hover:text-zinc-900'
                 )}
               >
                 {active && (
                   <motion.span
                     layoutId="desktopActiveNav"
                     transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-                    className="absolute inset-0 rounded-lg bg-emerald-50 border border-emerald-200/70"
+                    className="absolute inset-0 rounded-lg border border-emerald-200/70 bg-emerald-50"
                     aria-hidden="true"
                   />
                 )}
@@ -396,7 +603,7 @@ export default function App() {
           })}
         </nav>
 
-        <div className="mt-auto flex flex-col gap-2.5">
+        <div className="mt-auto flex flex-col gap-2">
           <button
             type="button"
             onClick={() => navigate('auth')}
@@ -405,38 +612,41 @@ export default function App() {
             <span
               className={cn(
                 'size-2 shrink-0 rounded-full',
-                waReady
-                  ? 'bg-emerald-500'
-                  : whatsapp.status === 'awaiting_code' || whatsapp.status === 'connecting'
-                    ? 'bg-amber-500'
-                    : 'bg-red-500'
+                waReady ? 'bg-emerald-500' : 'bg-amber-500'
               )}
               aria-hidden="true"
             />
             <div className="min-w-0">
               <div className="truncate text-[12px] font-semibold text-zinc-900 tabular-nums">
-                {waStatusLabel}
+                {waLabel}
               </div>
               <div className="truncate text-[11px] text-zinc-500">
-                {waReady ? 'Sender online' : 'Tap to link sender'}
+                {whatsapp.provider === 'meta' ? 'Direct Cloud API' : 'LRU Round-Robin'}
               </div>
             </div>
           </button>
-          <p className="px-1 text-[11px] text-zinc-400">
-            API protected by <span className="font-mono text-zinc-500">x-api-key</span>
-          </p>
+
+          {authRequired && (
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[12.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
+            >
+              <LogOut className="size-3.5" aria-hidden="true" />
+              Sign Out
+            </button>
+          )}
         </div>
       </aside>
 
-      {/* Main Column — Frameless, zero clunky top bar */}
+      {/* Main Column */}
       <div className="flex h-dvh min-w-0 flex-col overflow-hidden">
-        {/* Scrollable Content Viewport */}
         <main
           ref={scrollRef}
           className="scroll-pane flex-1 min-h-0 w-full min-w-0 pt-[env(safe-area-inset-top)] md:pt-0"
         >
           <div className="mx-auto w-full min-w-0 max-w-5xl px-4 pt-5 pb-6 md:px-8 md:pt-8 md:pb-10">
-            {/* Minimal Inline Page Header (no boxed bar, no divider line) */}
+            {/* Minimal Inline Page Header */}
             <div className="mb-5 flex items-start justify-between gap-3 md:mb-6">
               <div className="min-w-0">
                 <div className="flex items-center gap-2.5">
@@ -451,14 +661,10 @@ export default function App() {
                     <span
                       className={cn(
                         'size-1.5 shrink-0 rounded-full',
-                        waReady
-                          ? 'bg-emerald-500'
-                          : whatsapp.status === 'awaiting_code' || whatsapp.status === 'connecting'
-                            ? 'bg-amber-500'
-                            : 'bg-red-500'
+                        waReady ? 'bg-emerald-500' : 'bg-amber-500'
                       )}
                     />
-                    <span>{waReady ? 'Online' : waStatusLabel}</span>
+                    <span className="tabular-nums">{waLabel}</span>
                   </button>
                 </div>
                 <p className="mt-1 text-[13.5px] text-zinc-500 text-pretty">
@@ -479,6 +685,18 @@ export default function App() {
                 >
                   <RefreshCw className="size-4" aria-hidden="true" />
                 </motion.button>
+
+                {authRequired && (
+                  <motion.button
+                    whileTap={{ scale: 0.94 }}
+                    type="button"
+                    aria-label="Sign out"
+                    onClick={handleLogout}
+                    className="grid size-9 shrink-0 place-items-center rounded-full border border-zinc-200/80 bg-white text-zinc-600 shadow-2xs transition-colors hover:bg-zinc-50 hover:text-zinc-900 md:hidden"
+                  >
+                    <LogOut className="size-4" aria-hidden="true" />
+                  </motion.button>
+                )}
 
                 <motion.button
                   whileTap={{ scale: 0.97 }}
@@ -518,10 +736,13 @@ export default function App() {
 
                 {view === 'auth' && (
                   <SenderAuthView
-                    whatsapp={whatsapp}
-                    onPair={handlePair}
-                    onRequestDisconnect={handleRequestDisconnect}
-                    onNavigate={navigate}
+                    pool={pool}
+                    settings={settings}
+                    onAddSender={handleAddSender}
+                    onRepairSender={handleRepairSender}
+                    onTogglePause={handleTogglePause}
+                    onRequestDeleteSender={handleRequestDeleteSender}
+                    onSaveSettings={handleSaveSettings}
                     onCopied={showToast}
                   />
                 )}
@@ -532,7 +753,10 @@ export default function App() {
                     baseUrl={baseUrl}
                     loading={loading}
                     onCreate={handleOpenCreate}
-                    onEdit={handleOpenEdit}
+                    onEdit={(app) => {
+                      setEditingApp(app);
+                      setEditorOpen(true);
+                    }}
                     onTest={(app) => {
                       setTestAppId(app.id);
                       navigate('test');
@@ -563,11 +787,7 @@ export default function App() {
                 )}
 
                 {view === 'docs' && (
-                  <DocsView
-                    apps={apps}
-                    baseUrl={baseUrl}
-                    onCopied={showToast}
-                  />
+                  <DocsView apps={apps} baseUrl={baseUrl} onCopied={showToast} />
                 )}
               </motion.div>
             </AnimatePresence>
@@ -589,7 +809,7 @@ export default function App() {
                 onClick={() => navigate(item.id)}
                 className={cn(
                   'relative flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[11px] font-medium transition-colors active:scale-95',
-                  active ? 'text-emerald-700 font-semibold' : 'text-zinc-500'
+                  active ? 'font-semibold text-emerald-700' : 'text-zinc-500'
                 )}
               >
                 {active && (
@@ -638,37 +858,6 @@ export default function App() {
         onCancel={() => setConfirmState((prev) => ({ ...prev, open: false, action: null }))}
         onConfirm={runConfirmedAction}
       />
-
-      <Modal
-        open={passwordOpen}
-        title="Dashboard Locked"
-        description="Enter the ADMIN_PASSWORD configured for this gateway."
-        size="sm"
-        dismissable={false}
-      >
-        <form onSubmit={handleUnlock} className="flex flex-col gap-3">
-          <input
-            type="password"
-            autoComplete="current-password"
-            required
-            value={passwordValue}
-            onChange={(e) => setPasswordValue(e.target.value)}
-            placeholder="Admin password"
-            className="w-full rounded-lg border border-zinc-300 bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/15"
-          />
-          <button
-            type="submit"
-            className="w-full rounded-lg bg-emerald-600 px-4 py-2.5 text-[13.5px] font-semibold text-white hover:bg-emerald-700"
-          >
-            Unlock Dashboard
-          </button>
-          {passwordError && (
-            <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] font-medium text-red-700">
-              {passwordError}
-            </p>
-          )}
-        </form>
-      </Modal>
 
       <Toast message={toast} />
     </div>

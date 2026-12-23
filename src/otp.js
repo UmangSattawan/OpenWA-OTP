@@ -5,11 +5,29 @@ const DEFAULT_MAX_ATTEMPTS = Number(process.env.OTP_MAX_ATTEMPTS || 5);
 
 // In-memory store keyed by `${appId}:${phone}` -> { hash, expiresAt, attempts }
 const otpStore = new Map();
+// Recipient cooldown keyed by normalized phone -> nextAllowedTimestamp
+const recipientCooldowns = new Map();
+
+const FOOTNOTE_VARIATIONS = [
+  'Do not share this code with anyone.',
+  'Please keep this verification code private.',
+  'For your security, never share this OTP.',
+  'If you did not request this, you can safely ignore this message.',
+];
+
+const INTRO_VARIATIONS = [
+  'Your one-time password (OTP) is:',
+  'Here is your verification code:',
+  'Use this one-time code to continue:',
+];
 
 setInterval(() => {
   const now = Date.now();
   for (const [key, record] of otpStore.entries()) {
     if (record.expiresAt <= now) otpStore.delete(key);
+  }
+  for (const [phone, until] of recipientCooldowns.entries()) {
+    if (until <= now) recipientCooldowns.delete(phone);
   }
 }, 60_000).unref();
 
@@ -48,15 +66,65 @@ export function formatOtpValue(otp, style = 'spaced_grouped', bold = true) {
   return bold ? `*${formatted}*` : formatted;
 }
 
-export function renderOtpMessage({ template, appName, otp, ttlSeconds = 300, otpStyle = 'spaced_grouped', boldOtp = true }) {
-  const body = (template || DEFAULT_TEMPLATE).trim();
+function pickRandom(items) {
+  return items[crypto.randomInt(0, items.length)];
+}
+
+// Resolve inline {opt1|opt2|opt3} spin-tax blocks
+function applyInlineSpintax(text) {
+  return text.replace(/\{([^{}]+)\}/g, (match, group) => {
+    if (!group.includes('|')) return match;
+    const options = group.split('|').map((s) => s.trim()).filter(Boolean);
+    if (options.length === 0) return match;
+    return pickRandom(options);
+  });
+}
+
+export function renderOtpMessage({
+  template,
+  appName,
+  otp,
+  ttlSeconds = 300,
+  otpStyle = 'spaced_grouped',
+  boldOtp = true,
+  spintaxEnabled = false,
+}) {
+  let body = (template || DEFAULT_TEMPLATE).trim();
   const formattedOtp = formatOtpValue(otp, otpStyle, boldOtp);
   const expiryMinutes = Math.max(1, Math.round(ttlSeconds / 60));
+
+  if (spintaxEnabled) {
+    body = applyInlineSpintax(body);
+    // Subtle anti-fingerprint variation on standard default phrases
+    if (body.includes('Your one-time password (OTP) is:')) {
+      body = body.replace('Your one-time password (OTP) is:', pickRandom(INTRO_VARIATIONS));
+    }
+    if (body.includes('Do not share this code with anyone.')) {
+      body = body.replace('Do not share this code with anyone.', pickRandom(FOOTNOTE_VARIATIONS));
+    }
+  }
 
   return body
     .replaceAll('{{appName}}', String(appName || 'App'))
     .replaceAll('{{otp}}', formattedOtp)
     .replaceAll('{{expiry}}', String(expiryMinutes));
+}
+
+export function checkRecipientCooldown(phone, cooldownSeconds = 60) {
+  if (cooldownSeconds <= 0) return { limited: false, retryAfter: 0 };
+  const until = recipientCooldowns.get(phone);
+  if (until && until > Date.now()) {
+    return {
+      limited: true,
+      retryAfter: Math.ceil((until - Date.now()) / 1000),
+    };
+  }
+  return { limited: false, retryAfter: 0 };
+}
+
+export function startRecipientCooldown(phone, cooldownSeconds = 60) {
+  if (cooldownSeconds <= 0) return;
+  recipientCooldowns.set(phone, Date.now() + cooldownSeconds * 1000);
 }
 
 function hashOtp(appId, phone, otp) {

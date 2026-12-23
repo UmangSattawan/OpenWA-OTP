@@ -1,9 +1,27 @@
 import 'dotenv/config';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
-import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  isProductionMissingPassword,
+  isAdminPasswordConfigured,
+  verifyAdminPassword,
+  signAdminToken,
+  revokeAdminToken,
+  extractAdminToken,
+  setSessionCookie,
+  clearSessionCookie,
+  getAuthStatusForRequest,
+  requireAdminAuth,
+  checkLoginLockout,
+  recordFailedLogin,
+  clearFailedLogins,
+  corsMiddleware,
+  isIpAllowed,
+  normalizeClientIp,
+  securityHeadersMiddleware,
+} from './auth.js';
 import {
   DEFAULT_TEMPLATE,
   listApps,
@@ -19,7 +37,8 @@ import {
   addLog,
   listLogs,
   getSummaryStats,
-  sanitizeApp,
+  getSettings,
+  updateSettings,
 } from './store.js';
 import {
   normalizePhone,
@@ -27,36 +46,40 @@ import {
   renderOtpMessage,
   saveOtp,
   verifyOtp,
+  checkRecipientCooldown,
+  startRecipientCooldown,
 } from './otp.js';
 import {
   initWhatsApp,
   getWhatsAppStatus,
-  requestPairingCode,
-  disconnectWhatsApp,
+  getSenderPoolSnapshot,
+  addAndPairSender,
+  pairExistingSender,
+  toggleSenderPause,
+  updateSenderLabel,
+  removeSender,
   sendWhatsAppMessage,
 } from './whatsapp.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
 const PORT = Number(process.env.PORT || 3000);
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 
-const DIST_DIR = path.join(ROOT_DIR, 'dist');
+if (isProductionMissingPassword()) {
+  console.warn('[SECURITY WARNING] NODE_ENV=production but ADMIN_PASSWORD is not set. Admin login is locked (503).');
+}
 
 const app = express();
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(securityHeadersMiddleware);
+app.use(corsMiddleware);
 app.use(express.json({ limit: '128kb' }));
 app.use(express.static(DIST_DIR));
-
-// Constant-time string check for optional dashboard password
-function safeCompare(a, b) {
-  const hashA = crypto.createHash('sha256').update(String(a)).digest();
-  const hashB = crypto.createHash('sha256').update(String(b)).digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
 
 function extractApiKey(req) {
   const direct = req.get('x-api-key');
@@ -68,22 +91,45 @@ function extractApiKey(req) {
   return '';
 }
 
-function requireAdminAuth(req, res, next) {
-  if (!ADMIN_PASSWORD) return next();
-  const provided = req.get('x-admin-password') || '';
-  if (!provided || !safeCompare(provided, ADMIN_PASSWORD)) {
-    return res.status(401).json({
+function getBaseUrl(req) {
+  if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
+  return `${req.protocol}://${req.get('host')}`;
+}
+
+// Optional IP allowlist check for public API endpoints
+function enforceApiIpAllowlist(req, res, next) {
+  const settings = getSettings();
+  if (!settings.ipAllowlistEnabled || settings.ipAllowlist.length === 0) {
+    return next();
+  }
+  const clientIp = normalizeClientIp(req.ip || req.socket?.remoteAddress);
+  if (!isIpAllowed(clientIp, settings.ipAllowlist)) {
+    addLog({
+      appName: 'Firewall',
+      event: 'ip_blocked',
+      status: 'err',
+      detail: `Blocked IP ${clientIp}`,
+    });
+    return res.status(403).json({
       ok: false,
-      authRequired: true,
-      error: 'Dashboard password required.',
+      error: 'Forbidden: client IP is not in the gateway allowlist.',
     });
   }
   return next();
 }
 
+// Rate limiters
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: 'Too many login attempts. Please wait 15 minutes.' },
+});
+
 const sendLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 30,
+  max: 40,
   standardHeaders: true,
   legacyHeaders: false,
   message: { ok: false, error: 'Too many OTP requests. Please try again later.' },
@@ -91,7 +137,7 @@ const sendLimiter = rateLimit({
 
 const verifyLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 50,
+  max: 60,
   standardHeaders: true,
   legacyHeaders: false,
   message: { ok: false, error: 'Too many verification attempts. Please try again later.' },
@@ -99,23 +145,28 @@ const verifyLimiter = rateLimit({
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 12,
+  max: 15,
   standardHeaders: true,
   legacyHeaders: false,
   message: { ok: false, error: 'Too many pairing requests. Wait a moment and try again.' },
 });
 
-function getBaseUrl(req) {
-  if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
-  return `${req.protocol}://${req.get('host')}`;
-}
-
-async function handleSendOtpForApp(targetApp, rawPhone, res) {
+async function handleSendOtpForApp(targetApp, rawPhone, res, { isAdminTest = false } = {}) {
   const phone = normalizePhone(rawPhone);
   if (phone.length < 10 || phone.length > 15) {
     return res.status(400).json({
       ok: false,
       error: 'Provide a valid mobile number (e.g. 9876543210 or 919876543210).',
+    });
+  }
+
+  const settings = getSettings();
+  const cooldown = checkRecipientCooldown(phone, settings.recipientCooldownSeconds);
+  if (cooldown.limited) {
+    return res.status(429).json({
+      ok: false,
+      error: `Please wait ${cooldown.retryAfter}s before requesting another OTP for this number.`,
+      retryAfter: cooldown.retryAfter,
     });
   }
 
@@ -127,30 +178,35 @@ async function handleSendOtpForApp(targetApp, rawPhone, res) {
     ttlSeconds: targetApp.otpTtlSeconds,
     otpStyle: targetApp.otpStyle,
     boldOtp: targetApp.boldOtp,
+    spintaxEnabled: settings.spintaxEnabled,
   });
 
   try {
     const result = await sendWhatsAppMessage({ to: phone, text, otp });
     saveOtp(targetApp.id, phone, otp, targetApp.otpTtlSeconds);
+    startRecipientCooldown(phone, settings.recipientCooldownSeconds);
     recordAppStat(targetApp.id, 'sent');
     addLog({
       appId: targetApp.id,
       appName: targetApp.name,
+      senderLabel: result.senderLabel || '',
       event: 'otp_sent',
       status: 'ok',
       phone,
       detail: `Expires in ${Math.round(targetApp.otpTtlSeconds / 60)}m`,
     });
 
-    // Security: NEVER expose the OTP in the API response
+    // Security: NEVER expose the OTP or sender phone number in responses
     return res.json({
       ok: true,
       app: targetApp.slug,
       message: `OTP sent to +${phone} on WhatsApp.`,
       expiresIn: targetApp.otpTtlSeconds,
       messageId: result.id,
+      ...(isAdminTest && result.senderLabel ? { sender: result.senderLabel } : {}),
     });
   } catch (err) {
+    const status = err?.status || 502;
     recordAppStat(targetApp.id, 'failed');
     addLog({
       appId: targetApp.id,
@@ -160,7 +216,7 @@ async function handleSendOtpForApp(targetApp, rawPhone, res) {
       phone,
       detail: err?.message || 'Send error',
     });
-    return res.status(502).json({
+    return res.status(status).json({
       ok: false,
       error: err?.message || 'Failed to send WhatsApp OTP.',
     });
@@ -211,19 +267,85 @@ function handleVerifyOtpForApp(targetApp, rawPhone, rawOtp, res) {
   });
 }
 
-// ---------- Health Endpoints (for Render / monitoring) ----------
+// ---------- Health Endpoints ----------
 function healthHandler(_req, res) {
   const wa = getWhatsAppStatus();
   res.json({
     ok: true,
-    service: 'wa-otp-gateway',
+    service: 'openwa-otp',
     provider: wa.provider,
     whatsappReady: wa.ready,
+    activeSenders: wa.activeCount,
+    totalSenders: wa.totalCount,
     status: wa.status,
   });
 }
 app.get('/health', healthHandler);
 app.get('/api/health', healthHandler);
+
+// ---------- Admin Auth Endpoints (Public) ----------
+app.get('/api/admin/auth/status', (req, res) => {
+  res.json({ ok: true, ...getAuthStatusForRequest(req) });
+});
+
+app.post('/api/admin/auth/login', loginLimiter, (req, res) => {
+  if (isProductionMissingPassword()) {
+    return res.status(503).json({
+      ok: false,
+      error: 'Server misconfigured: ADMIN_PASSWORD must be configured in production.',
+    });
+  }
+
+  if (!isAdminPasswordConfigured()) {
+    return res.json({ ok: true, required: false, authenticated: true });
+  }
+
+  const clientIp = normalizeClientIp(req.ip || req.socket?.remoteAddress);
+  const lock = checkLoginLockout(clientIp);
+  if (lock.locked) {
+    return res.status(429).json({
+      ok: false,
+      error: `Account temporarily locked due to failed attempts. Retry in ${lock.retryAfterSeconds}s.`,
+      retryAfter: lock.retryAfterSeconds,
+    });
+  }
+
+  const password = req.body?.password || '';
+  if (!verifyAdminPassword(password)) {
+    recordFailedLogin(clientIp);
+    addLog({
+      appName: 'Admin Auth',
+      event: 'admin_login_failed',
+      status: 'err',
+      detail: `Failed login from ${clientIp}`,
+    });
+    return res.status(401).json({ ok: false, error: 'Invalid admin password.' });
+  }
+
+  clearFailedLogins(clientIp);
+  const session = signAdminToken();
+  setSessionCookie(res, session.token, session.maxAgeMs);
+  addLog({
+    appName: 'Admin Auth',
+    event: 'admin_login',
+    status: 'ok',
+    detail: `Signed in from ${clientIp}`,
+  });
+
+  return res.json({
+    ok: true,
+    authenticated: true,
+    token: session.token,
+    expiresAt: session.expiresAt,
+  });
+});
+
+app.post('/api/admin/auth/logout', (req, res) => {
+  const token = extractAdminToken(req);
+  if (token) revokeAdminToken(token);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
 
 // ---------- Public Protected API v1 (Strictly requires x-api-key) ----------
 function authenticateAppSlug(req, res, next) {
@@ -269,50 +391,61 @@ function authenticateByKeyOnly(req, res, next) {
   return next();
 }
 
-app.post('/api/v1/apps/:slug/send-otp', sendLimiter, authenticateAppSlug, (req, res) => {
+app.post('/api/v1/apps/:slug/send-otp', enforceApiIpAllowlist, sendLimiter, authenticateAppSlug, (req, res) => {
   handleSendOtpForApp(req.targetApp, req.body?.phone, res);
 });
 
-app.post('/api/v1/apps/:slug/verify-otp', verifyLimiter, authenticateAppSlug, (req, res) => {
+app.post('/api/v1/apps/:slug/verify-otp', enforceApiIpAllowlist, verifyLimiter, authenticateAppSlug, (req, res) => {
   handleVerifyOtpForApp(req.targetApp, req.body?.phone, req.body?.otp, res);
 });
 
-app.post('/api/v1/send-otp', sendLimiter, authenticateByKeyOnly, (req, res) => {
+app.post('/api/v1/send-otp', enforceApiIpAllowlist, sendLimiter, authenticateByKeyOnly, (req, res) => {
   handleSendOtpForApp(req.targetApp, req.body?.phone, res);
 });
 
-app.post('/api/v1/verify-otp', verifyLimiter, authenticateByKeyOnly, (req, res) => {
+app.post('/api/v1/verify-otp', enforceApiIpAllowlist, verifyLimiter, authenticateByKeyOnly, (req, res) => {
   handleVerifyOtpForApp(req.targetApp, req.body?.phone, req.body?.otp, res);
 });
 
-// ---------- Admin Dashboard API ----------
+// ---------- Protected Admin Dashboard API ----------
 app.get('/api/admin/overview', requireAdminAuth, (req, res) => {
   res.json({
     ok: true,
     baseUrl: getBaseUrl(req),
-    passwordProtected: Boolean(ADMIN_PASSWORD),
+    passwordProtected: isAdminPasswordConfigured(),
     defaultTemplate: DEFAULT_TEMPLATE,
     whatsapp: getWhatsAppStatus(),
+    pool: getSenderPoolSnapshot(),
+    settings: getSettings(),
     stats: getSummaryStats(),
     apps: listApps(),
-    logs: listLogs(40),
+    logs: listLogs(50),
   });
 });
 
-app.get('/api/admin/whatsapp/status', requireAdminAuth, (_req, res) => {
-  res.json({ ok: true, whatsapp: getWhatsAppStatus() });
+// Multi-Sender Pool Management
+app.get('/api/admin/senders', requireAdminAuth, (_req, res) => {
+  res.json({ ok: true, pool: getSenderPoolSnapshot(), whatsapp: getWhatsAppStatus() });
 });
 
-app.post('/api/admin/whatsapp/pair', requireAdminAuth, authLimiter, async (req, res) => {
+app.post('/api/admin/senders', requireAdminAuth, authLimiter, async (req, res) => {
   try {
-    const result = await requestPairingCode(req.body?.phone);
-    addLog({
-      appName: 'Sender Auth',
-      event: 'pairing_requested',
-      status: 'ok',
+    const result = await addAndPairSender({
+      label: req.body?.label,
       phone: req.body?.phone,
-      detail: '8-digit pairing code generated',
     });
+    res.status(201).json({ ok: true, ...result, whatsapp: getWhatsAppStatus() });
+  } catch (err) {
+    res.status(err.status || 500).json({
+      ok: false,
+      error: err?.message || 'Failed to add and pair sender.',
+    });
+  }
+});
+
+app.post('/api/admin/senders/:id/pair', requireAdminAuth, authLimiter, async (req, res) => {
+  try {
+    const result = await pairExistingSender(req.params.id, req.body?.phone);
     res.json({ ok: true, ...result, whatsapp: getWhatsAppStatus() });
   } catch (err) {
     res.status(err.status || 500).json({
@@ -322,21 +455,47 @@ app.post('/api/admin/whatsapp/pair', requireAdminAuth, authLimiter, async (req, 
   }
 });
 
-app.post('/api/admin/whatsapp/disconnect', requireAdminAuth, async (_req, res) => {
+app.patch('/api/admin/senders/:id', requireAdminAuth, async (req, res) => {
   try {
-    const whatsapp = await disconnectWhatsApp();
-    addLog({
-      appName: 'Sender Auth',
-      event: 'disconnected',
-      status: 'warn',
-      detail: 'WhatsApp sender logged out',
-    });
-    res.json({ ok: true, whatsapp });
+    let pool = null;
+    if (typeof req.body?.paused === 'boolean') {
+      pool = await toggleSenderPause(req.params.id, req.body.paused);
+    }
+    if (req.body?.label !== undefined) {
+      pool = await updateSenderLabel(req.params.id, req.body.label);
+    }
+    res.json({ ok: true, pool: pool || getSenderPoolSnapshot(), whatsapp: getWhatsAppStatus() });
   } catch (err) {
-    res.status(500).json({ ok: false, error: err?.message || 'Failed to disconnect.' });
+    res.status(err.status || 400).json({ ok: false, error: err?.message || 'Update failed.' });
   }
 });
 
+app.delete('/api/admin/senders/:id', requireAdminAuth, async (req, res) => {
+  try {
+    const pool = await removeSender(req.params.id);
+    res.json({ ok: true, pool, whatsapp: getWhatsAppStatus() });
+  } catch (err) {
+    res.status(err.status || 400).json({ ok: false, error: err?.message || 'Delete failed.' });
+  }
+});
+
+// Settings (Anti-ban & Security)
+app.get('/api/admin/settings', requireAdminAuth, (_req, res) => {
+  res.json({ ok: true, settings: getSettings() });
+});
+
+app.patch('/api/admin/settings', requireAdminAuth, (req, res) => {
+  const settings = updateSettings(req.body || {});
+  addLog({
+    appName: 'Security',
+    event: 'settings_updated',
+    status: 'ok',
+    detail: 'Updated anti-ban / security settings',
+  });
+  res.json({ ok: true, settings });
+});
+
+// Apps Management
 app.get('/api/admin/apps', requireAdminAuth, (_req, res) => {
   res.json({ ok: true, apps: listApps() });
 });
@@ -404,13 +563,13 @@ app.delete('/api/admin/apps/:id', requireAdminAuth, (req, res) => {
   }
 });
 
-// Internal test endpoints for the Dashboard Test Console (avoids exposing secret key in browser)
+// Dashboard Test Console endpoints
 app.post('/api/admin/apps/:id/test-send-otp', requireAdminAuth, sendLimiter, (req, res) => {
   const targetApp = getAppById(req.params.id);
   if (!targetApp) {
     return res.status(404).json({ ok: false, error: 'App not found.' });
   }
-  handleSendOtpForApp(targetApp, req.body?.phone, res);
+  handleSendOtpForApp(targetApp, req.body?.phone, res, { isAdminTest: true });
 });
 
 app.post('/api/admin/apps/:id/test-verify-otp', requireAdminAuth, verifyLimiter, (req, res) => {
@@ -425,17 +584,15 @@ app.get('/api/admin/logs', requireAdminAuth, (_req, res) => {
   res.json({ ok: true, logs: listLogs(50), stats: getSummaryStats() });
 });
 
-// Catch-all for unknown API routes
 app.use('/api', (_req, res) => {
   res.status(404).json({ ok: false, error: 'API route not found.' });
 });
 
-// SPA fallback for React dashboard
 app.get('*', (_req, res) => {
   res.sendFile(path.join(DIST_DIR, 'index.html'));
 });
 
 app.listen(PORT, () => {
-  console.log(`wa-otp-gateway dashboard running on http://localhost:${PORT}`);
+  console.log(`OpenWA-OTP running on port ${PORT} (env: ${process.env.NODE_ENV || 'development'})`);
   initWhatsApp().catch((err) => console.error('WhatsApp startup failed:', err));
 });

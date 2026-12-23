@@ -115,16 +115,33 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+export function formatRelativeTime(iso: string | null): string {
+  if (!iso) return 'Never';
+  const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
 export const EVENT_META: Record<string, { label: string; tone: 'ok' | 'warn' | 'err' | 'neutral' }> = {
   otp_sent: { label: 'OTP Sent', tone: 'ok' },
   otp_verified: { label: 'Verified', tone: 'ok' },
   send_failed: { label: 'Send Failed', tone: 'err' },
   verify_failed: { label: 'Verify Failed', tone: 'warn' },
   invalid_key: { label: 'Blocked Key', tone: 'err' },
+  ip_blocked: { label: 'IP Blocked', tone: 'err' },
+  admin_login: { label: 'Admin Login', tone: 'ok' },
+  admin_login_failed: { label: 'Bad Login', tone: 'err' },
+  settings_updated: { label: 'Settings', tone: 'neutral' },
   app_created: { label: 'App Created', tone: 'neutral' },
   app_updated: { label: 'App Updated', tone: 'neutral' },
   app_deleted: { label: 'App Deleted', tone: 'warn' },
   key_rotated: { label: 'Key Rotated', tone: 'warn' },
   pairing_requested: { label: 'Pairing Code', tone: 'neutral' },
+  sender_paused: { label: 'Paused', tone: 'warn' },
+  sender_resumed: { label: 'Resumed', tone: 'ok' },
+  sender_banned: { label: 'Banned', tone: 'err' },
+  sender_failover: { label: 'Failover', tone: 'warn' },
   disconnected: { label: 'Disconnected', tone: 'warn' },
 };
