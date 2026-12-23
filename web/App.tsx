@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
 import {
   BookOpen,
   KeyRound,
@@ -15,6 +14,7 @@ import {
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { AppEditorModal } from './components/AppEditorModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { ManageKeysModal } from './components/ManageKeysModal';
 import { Toast } from './components/Toast';
 import { ApiError, apiRequest, setAdminToken } from './lib/api';
 import { TEMPLATE_PRESETS, cn } from './lib/utils';
@@ -46,37 +46,37 @@ const NAV_ITEMS: Array<{
 }> = [
   {
     id: 'overview',
-    label: 'Overview',
+    label: 'Home',
     shortLabel: 'Home',
-    subtitle: 'Pool health, metrics & delivery logs',
+    subtitle: 'Status, counts & recent OTP activity',
     icon: LayoutGrid,
   },
   {
     id: 'auth',
-    label: 'Senders',
-    shortLabel: 'Senders',
-    subtitle: 'Multi-number pool, rotation & anti-ban rules',
+    label: 'Numbers',
+    shortLabel: 'Numbers',
+    subtitle: 'Connect 1 or more WhatsApp sender numbers',
     icon: Smartphone,
   },
   {
     id: 'apps',
-    label: 'Apps & Keys',
+    label: 'Apps',
     shortLabel: 'Apps',
-    subtitle: 'Custom endpoints & SHA-256 API keys',
+    subtitle: 'Create endpoints and multiple API keys',
     icon: KeyRound,
   },
   {
     id: 'test',
-    label: 'Test Console',
+    label: 'Test',
     shortLabel: 'Test',
-    subtitle: 'Send and verify OTPs safely',
+    subtitle: 'Send and verify OTPs right here',
     icon: Send,
   },
   {
     id: 'docs',
-    label: 'API Docs',
+    label: 'Docs',
     shortLabel: 'Docs',
-    subtitle: 'Integration guide, endpoints & code examples',
+    subtitle: 'Ready-to-copy code for your apps',
     icon: BookOpen,
   },
 ];
@@ -124,7 +124,6 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
-  const [productionMissingPassword, setProductionMissingPassword] = useState(false);
   const [passwordInput, setPasswordInput] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState('');
@@ -161,6 +160,7 @@ export default function App() {
   // Modals
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingApp, setEditingApp] = useState<OtpApp | null>(null);
+  const [keysModalAppId, setKeysModalAppId] = useState<string | null>(null);
   const [keyModal, setKeyModal] = useState<KeyModalState>({
     open: false,
     title: '',
@@ -185,7 +185,7 @@ export default function App() {
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2400);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
   const loadOverview = useCallback(
@@ -207,7 +207,6 @@ export default function App() {
         if (err instanceof ApiError && err.authRequired) {
           setAuthRequired(true);
           setAuthenticated(false);
-          setProductionMissingPassword(err.productionMissingPassword);
         } else if (!silent) {
           showToast(err instanceof Error ? err.message : 'Failed to load dashboard');
         }
@@ -218,26 +217,26 @@ export default function App() {
     [showToast]
   );
 
-  // Initial auth check
+  // Initial check: opens directly unless user explicitly set ADMIN_PASSWORD in .env
   useEffect(() => {
     (async () => {
       try {
         const status = await apiRequest<AuthStatusResponse>('/api/admin/auth/status');
         setAuthRequired(status.required);
         setAuthenticated(status.authenticated);
-        setProductionMissingPassword(status.productionMissingPassword);
         if (status.authenticated) {
           await loadOverview();
         }
       } catch {
-        setLoginError('Unable to reach gateway backend.');
+        setAuthenticated(true);
+        await loadOverview();
       } finally {
         setAuthChecking(false);
       }
     })();
   }, [loadOverview]);
 
-  // Poll senders while any sender is awaiting pairing code or connecting
+  // Poll senders only while one is waiting for pairing code or connecting
   useEffect(() => {
     if (!authenticated) return;
     const shouldPoll = pool.senders.some(
@@ -256,11 +255,11 @@ export default function App() {
         setPool(res.pool);
         setWhatsapp(res.whatsapp);
         if (res.pool.activeCount > prevActive) {
-          showToast('WhatsApp sender connected');
+          showToast('WhatsApp connected');
           loadOverview(true);
         }
       } catch {
-        // ignore transient poll failures
+        // ignore transient poll errors
       }
     }, 2500);
 
@@ -291,7 +290,7 @@ export default function App() {
     try {
       await apiRequest('/api/admin/auth/logout', { method: 'POST' });
     } catch {
-      // ignore logout network error
+      // ignore
     }
     setAdminToken('');
     setAuthenticated(false);
@@ -320,21 +319,42 @@ export default function App() {
     } else {
       const res = await apiRequest<{ ok: boolean; app: OtpApp; apiKey: string }>(
         '/api/admin/apps',
-        {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }
+        { method: 'POST', body: JSON.stringify(payload) }
       );
       setEditorOpen(false);
       await loadOverview(true);
       setKeyModal({
         open: true,
-        title: 'App & API Key Created',
+        title: 'App & API Key Ready',
         appName: res.app.name,
         slug: res.app.slug,
         apiKey: res.apiKey,
       });
     }
+  };
+
+  const handleCreateAppKey = async (appId: string, name: string) => {
+    const res = await apiRequest<{
+      ok: boolean;
+      app: OtpApp;
+      apiKey: string;
+      key: { name: string };
+    }>(`/api/admin/apps/${appId}/keys`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    setApps((prev) => prev.map((a) => (a.id === res.app.id ? res.app : a)));
+    showToast(`Created key "${res.key.name}"`);
+    return { apiKey: res.apiKey, keyName: res.key.name };
+  };
+
+  const handleRevokeAppKey = async (appId: string, keyId: string, keyName: string) => {
+    const res = await apiRequest<{ ok: boolean; app: OtpApp }>(
+      `/api/admin/apps/${appId}/keys/${keyId}`,
+      { method: 'DELETE' }
+    );
+    setApps((prev) => prev.map((a) => (a.id === res.app.id ? res.app : a)));
+    showToast(`Revoked "${keyName}"`);
   };
 
   const handleAddSender = async (label: string, phone: string) => {
@@ -348,7 +368,7 @@ export default function App() {
     });
     setPool(res.pool);
     setWhatsapp(res.whatsapp);
-    showToast('Pairing code generated');
+    showToast('Pairing code ready');
   };
 
   const handleRepairSender = async (senderId: string, phone: string) => {
@@ -363,9 +383,9 @@ export default function App() {
       });
       setPool(res.pool);
       setWhatsapp(res.whatsapp);
-      showToast('New pairing code ready');
+      showToast('New code ready');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to re-pair');
+      showToast(err instanceof Error ? err.message : 'Failed to get code');
     }
   };
 
@@ -383,7 +403,7 @@ export default function App() {
       setWhatsapp(res.whatsapp);
       showToast(sender.paused ? `${sender.label} resumed` : `${sender.label} paused`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to update sender');
+      showToast(err instanceof Error ? err.message : 'Update failed');
     }
   };
 
@@ -391,8 +411,8 @@ export default function App() {
     setConfirmState({
       open: true,
       title: `Remove ${sender.label}?`,
-      description: 'Logs out this WhatsApp sender session and removes its local auth directory.',
-      confirmLabel: 'Remove Sender',
+      description: 'Disconnects this WhatsApp session and clears its saved auth files.',
+      confirmLabel: 'Remove',
       tone: 'danger',
       action: async () => {
         const res = await apiRequest<{
@@ -402,7 +422,7 @@ export default function App() {
         }>(`/api/admin/senders/${sender.id}`, { method: 'DELETE' });
         setPool(res.pool);
         setWhatsapp(res.whatsapp);
-        showToast('Sender removed');
+        showToast('Number removed');
       },
     });
   };
@@ -411,49 +431,21 @@ export default function App() {
     try {
       const res = await apiRequest<{ ok: boolean; settings: GatewaySettings }>(
         '/api/admin/settings',
-        {
-          method: 'PATCH',
-          body: JSON.stringify(patch),
-        }
+        { method: 'PATCH', body: JSON.stringify(patch) }
       );
       setSettings(res.settings);
-      showToast('Security settings saved');
+      showToast('Settings saved');
       loadOverview(true);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to save settings');
     }
   };
 
-  const handleRotateKey = (app: OtpApp) => {
-    setConfirmState({
-      open: true,
-      title: `Rotate key for ${app.name}?`,
-      description:
-        'The current secret key will stop working immediately. Any client using it will get 401 Unauthorized.',
-      confirmLabel: 'Rotate Key',
-      tone: 'warn',
-      action: async () => {
-        const res = await apiRequest<{ ok: boolean; app: OtpApp; apiKey: string }>(
-          `/api/admin/apps/${app.id}/rotate-key`,
-          { method: 'POST' }
-        );
-        await loadOverview(true);
-        setKeyModal({
-          open: true,
-          title: 'New API Key Generated',
-          appName: res.app.name,
-          slug: res.app.slug,
-          apiKey: res.apiKey,
-        });
-      },
-    });
-  };
-
   const handleDeleteApp = (app: OtpApp) => {
     setConfirmState({
       open: true,
       title: `Delete ${app.name}?`,
-      description: `This permanently deletes /api/v1/apps/${app.slug} and revokes its API key.`,
+      description: `Removes /api/v1/apps/${app.slug} and revokes all of its API keys.`,
       confirmLabel: 'Delete App',
       tone: 'danger',
       action: async () => {
@@ -477,72 +469,52 @@ export default function App() {
     }
   };
 
-  // Loading auth state
   if (authChecking) {
     return (
-      <div className="grid h-dvh w-full place-items-center bg-[#f6f7f9]">
-        <div className="text-[13.5px] font-medium text-zinc-500">Checking session…</div>
+      <div className="grid h-dvh w-full place-items-center bg-[#f8fafc]">
+        <div className="text-[13.5px] font-medium text-zinc-500">Loading…</div>
       </div>
     );
   }
 
-  // Strict Admin Login Screen (never exposes dashboard before JWT auth)
-  if (!authenticated) {
+  // Shown ONLY when user explicitly sets ADMIN_PASSWORD in .env
+  if (!authenticated && authRequired) {
     return (
-      <div className="grid h-dvh w-full place-items-center bg-[#f6f7f9] p-4">
+      <div className="grid h-dvh w-full place-items-center bg-[#f8fafc] p-4">
         <div className="w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-6 shadow-sm">
           <div className="flex items-center gap-3">
             <div className="grid size-10 place-items-center rounded-xl bg-emerald-600 text-white">
-              <Lock className="size-5" aria-hidden="true" />
+              <Lock className="size-5" />
             </div>
             <div>
               <h1 className="m-0 text-[18px] font-bold text-zinc-900">OpenWA-OTP</h1>
-              <p className="m-0 text-[12.5px] text-zinc-500">Protected Admin Console</p>
+              <p className="m-0 text-[12.5px] text-zinc-500">Enter your password to continue</p>
             </div>
           </div>
 
-          {productionMissingPassword ? (
-            <p className="mt-5 rounded-xl border border-red-200 bg-red-50 p-3 text-[13px] font-medium text-red-700">
-              Server misconfigured: set <span className="font-mono">ADMIN_PASSWORD</span> in your
-              environment variables to unlock the admin panel.
-            </p>
-          ) : (
-            <form onSubmit={handleLogin} className="mt-5 flex flex-col gap-3.5">
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="admin-pw" className="text-[12.5px] font-semibold text-zinc-700">
-                  Admin Password
-                </label>
-                <input
-                  id="admin-pw"
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Enter ADMIN_PASSWORD"
-                  className="w-full rounded-lg border border-zinc-300 bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/15"
-                />
-              </div>
-
-              <motion.button
-                whileTap={{ scale: 0.98 }}
-                type="submit"
-                disabled={loginBusy}
-                className="w-full rounded-lg bg-emerald-600 px-4 py-2.5 text-[14px] font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-55"
-              >
-                {loginBusy ? 'Signing in…' : 'Sign In'}
-              </motion.button>
-
-              {loginError && (
-                <p
-                  role="alert"
-                  className="m-0 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] font-medium text-red-700"
-                >
-                  {loginError}
-                </p>
-              )}
-            </form>
-          )}
+          <form onSubmit={handleLogin} className="mt-5 flex flex-col gap-3">
+            <input
+              type="password"
+              autoComplete="current-password"
+              required
+              value={passwordInput}
+              onChange={(e) => setPasswordInput(e.target.value)}
+              placeholder="Admin password"
+              className="w-full rounded-lg border border-zinc-300 bg-white px-3.5 py-2.5 text-[14px] text-zinc-900 focus:border-emerald-600"
+            />
+            <button
+              type="submit"
+              disabled={loginBusy}
+              className="w-full rounded-lg bg-emerald-600 px-4 py-2.5 text-[14px] font-semibold text-white hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-55"
+            >
+              {loginBusy ? 'Signing in…' : 'Open Dashboard'}
+            </button>
+            {loginError && (
+              <p className="m-0 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] font-medium text-red-700">
+                {loginError}
+              </p>
+            )}
+          </form>
         </div>
         <Toast message={toast} />
       </div>
@@ -555,20 +527,21 @@ export default function App() {
     whatsapp.provider === 'meta'
       ? 'Meta API'
       : waReady
-        ? `${whatsapp.activeCount}/${whatsapp.totalCount} online`
-        : 'No sender';
+        ? `${whatsapp.activeCount} online`
+        : 'Offline';
+  const keysModalApp = keysModalAppId ? apps.find((a) => a.id === keysModalAppId) || null : null;
 
   return (
-    <div className="grid h-dvh w-full overflow-hidden bg-[#f6f7f9] md:grid-cols-[248px_minmax(0,1fr)]">
+    <div className="grid h-dvh w-full overflow-hidden bg-[#f8fafc] md:grid-cols-[236px_minmax(0,1fr)]">
       {/* Desktop Sidebar */}
-      <aside className="hidden h-dvh flex-col border-r border-zinc-200/80 bg-white px-3.5 py-5 md:flex">
+      <aside className="hidden h-dvh flex-col border-r border-zinc-200/80 bg-white px-3 py-5 md:flex">
         <div className="flex items-center gap-2.5 px-2">
           <div className="grid size-8 shrink-0 place-items-center rounded-lg bg-emerald-600 text-white">
-            <ShieldCheck className="size-4" aria-hidden="true" />
+            <ShieldCheck className="size-4" />
           </div>
           <div className="min-w-0">
             <div className="text-[14.5px] font-bold leading-tight text-zinc-900">OpenWA-OTP</div>
-            <div className="text-[11px] text-zinc-500">Gateway Console</div>
+            <div className="text-[11px] text-zinc-500">WhatsApp OTP Console</div>
           </div>
         </div>
 
@@ -582,22 +555,14 @@ export default function App() {
                 type="button"
                 onClick={() => navigate(item.id)}
                 className={cn(
-                  'relative flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13.5px] font-medium transition-colors active:scale-[0.98]',
+                  'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13.5px] font-medium transition-colors duration-100',
                   active
-                    ? 'font-semibold text-emerald-800'
-                    : 'text-zinc-600 hover:bg-zinc-100/70 hover:text-zinc-900'
+                    ? 'bg-emerald-50 font-semibold text-emerald-800'
+                    : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
                 )}
               >
-                {active && (
-                  <motion.span
-                    layoutId="desktopActiveNav"
-                    transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-                    className="absolute inset-0 rounded-lg border border-emerald-200/70 bg-emerald-50"
-                    aria-hidden="true"
-                  />
-                )}
-                <Icon className="relative z-10 size-4 shrink-0" aria-hidden="true" />
-                <span className="relative z-10">{item.label}</span>
+                <Icon className="size-4 shrink-0" />
+                <span>{item.label}</span>
               </button>
             );
           })}
@@ -607,21 +572,18 @@ export default function App() {
           <button
             type="button"
             onClick={() => navigate('auth')}
-            className="flex w-full items-center gap-2.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-left transition-colors hover:bg-zinc-100 active:scale-[0.98]"
+            className="flex w-full items-center gap-2.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-left transition-colors hover:bg-zinc-100"
           >
             <span
               className={cn(
                 'size-2 shrink-0 rounded-full',
                 waReady ? 'bg-emerald-500' : 'bg-amber-500'
               )}
-              aria-hidden="true"
             />
             <div className="min-w-0">
-              <div className="truncate text-[12px] font-semibold text-zinc-900 tabular-nums">
-                {waLabel}
-              </div>
+              <div className="truncate text-[12px] font-semibold text-zinc-900">{waLabel}</div>
               <div className="truncate text-[11px] text-zinc-500">
-                {whatsapp.provider === 'meta' ? 'Direct Cloud API' : 'LRU Round-Robin'}
+                {waReady ? 'Ready to send OTPs' : 'Tap to connect'}
               </div>
             </div>
           </button>
@@ -630,171 +592,146 @@ export default function App() {
             <button
               type="button"
               onClick={handleLogout}
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[12.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[12.5px] font-medium text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900"
             >
-              <LogOut className="size-3.5" aria-hidden="true" />
+              <LogOut className="size-3.5" />
               Sign Out
             </button>
           )}
         </div>
       </aside>
 
-      {/* Main Column */}
+      {/* Main Content */}
       <div className="flex h-dvh min-w-0 flex-col overflow-hidden">
         <main
           ref={scrollRef}
           className="scroll-pane flex-1 min-h-0 w-full min-w-0 pt-[env(safe-area-inset-top)] md:pt-0"
         >
-          <div className="mx-auto w-full min-w-0 max-w-5xl px-4 pt-5 pb-6 md:px-8 md:pt-8 md:pb-10">
-            {/* Minimal Inline Page Header */}
-            <div className="mb-5 flex items-start justify-between gap-3 md:mb-6">
+          <div className="mx-auto w-full min-w-0 max-w-5xl px-4 pt-5 pb-6 md:px-8 md:pt-7 md:pb-10">
+            {/* Clean Frameless Inline Title Row */}
+            <div className="mb-5 flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex items-center gap-2.5">
-                  <h1 className="m-0 text-[24px] font-bold leading-tight text-zinc-900 text-balance md:text-[26px]">
+                <div className="flex items-center gap-2">
+                  <h1 className="m-0 text-[23px] font-bold leading-tight text-zinc-900 md:text-[26px]">
                     {activeNav.label}
                   </h1>
                   <button
                     type="button"
                     onClick={() => navigate('auth')}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-zinc-700 shadow-2xs transition-colors hover:bg-zinc-50 active:scale-95 md:hidden"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-zinc-700 md:hidden"
                   >
                     <span
                       className={cn(
-                        'size-1.5 shrink-0 rounded-full',
+                        'size-1.5 rounded-full',
                         waReady ? 'bg-emerald-500' : 'bg-amber-500'
                       )}
                     />
-                    <span className="tabular-nums">{waLabel}</span>
+                    {waLabel}
                   </button>
                 </div>
-                <p className="mt-1 text-[13.5px] text-zinc-500 text-pretty">
-                  {activeNav.subtitle}
-                </p>
+                <p className="mt-0.5 text-[13.5px] text-zinc-500">{activeNav.subtitle}</p>
               </div>
 
               <div className="flex shrink-0 items-center gap-2 pt-0.5">
-                <motion.button
-                  whileTap={{ scale: 0.94 }}
+                <button
                   type="button"
-                  aria-label="Refresh dashboard"
+                  aria-label="Refresh"
                   onClick={async () => {
                     await loadOverview(true);
-                    showToast('Synced');
+                    showToast('Refreshed');
                   }}
-                  className="grid size-9 shrink-0 place-items-center rounded-full border border-zinc-200/80 bg-white text-zinc-600 shadow-2xs transition-colors hover:bg-zinc-50 hover:text-zinc-900"
+                  className="grid size-9 shrink-0 place-items-center rounded-full border border-zinc-200 bg-white text-zinc-600 transition-colors hover:bg-zinc-50 active:scale-95"
                 >
-                  <RefreshCw className="size-4" aria-hidden="true" />
-                </motion.button>
+                  <RefreshCw className="size-4" />
+                </button>
 
                 {authRequired && (
-                  <motion.button
-                    whileTap={{ scale: 0.94 }}
+                  <button
                     type="button"
                     aria-label="Sign out"
                     onClick={handleLogout}
-                    className="grid size-9 shrink-0 place-items-center rounded-full border border-zinc-200/80 bg-white text-zinc-600 shadow-2xs transition-colors hover:bg-zinc-50 hover:text-zinc-900 md:hidden"
+                    className="grid size-9 shrink-0 place-items-center rounded-full border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 active:scale-95 md:hidden"
                   >
-                    <LogOut className="size-4" aria-hidden="true" />
-                  </motion.button>
+                    <LogOut className="size-4" />
+                  </button>
                 )}
 
-                <motion.button
-                  whileTap={{ scale: 0.97 }}
+                <button
                   type="button"
                   onClick={handleOpenCreate}
-                  className="hidden items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2 text-[13px] font-semibold text-white shadow-2xs transition-colors hover:bg-emerald-700 md:inline-flex"
+                  className="hidden items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-700 active:scale-[0.98] md:inline-flex"
                 >
-                  <Plus className="size-4" aria-hidden="true" />
-                  Create App
-                </motion.button>
+                  <Plus className="size-4" />
+                  New App
+                </button>
               </div>
             </div>
 
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={view}
-                className="w-full min-w-0"
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.16, ease: 'easeOut' }}
-              >
-                {view === 'overview' && (
-                  <OverviewView
-                    whatsapp={whatsapp}
-                    stats={stats}
-                    logs={logs}
-                    loading={loading}
-                    onNavigate={navigate}
-                    onCreateApp={handleOpenCreate}
-                    onRefreshLogs={async () => {
-                      await loadOverview(true);
-                      showToast('Logs refreshed');
-                    }}
-                  />
-                )}
+            {view === 'overview' && (
+              <OverviewView
+                whatsapp={whatsapp}
+                stats={stats}
+                logs={logs}
+                loading={loading}
+                onNavigate={navigate}
+                onCreateApp={handleOpenCreate}
+                onRefreshLogs={async () => {
+                  await loadOverview(true);
+                  showToast('Refreshed');
+                }}
+              />
+            )}
 
-                {view === 'auth' && (
-                  <SenderAuthView
-                    pool={pool}
-                    settings={settings}
-                    onAddSender={handleAddSender}
-                    onRepairSender={handleRepairSender}
-                    onTogglePause={handleTogglePause}
-                    onRequestDeleteSender={handleRequestDeleteSender}
-                    onSaveSettings={handleSaveSettings}
-                    onCopied={showToast}
-                  />
-                )}
+            {view === 'auth' && (
+              <SenderAuthView
+                pool={pool}
+                settings={settings}
+                onAddSender={handleAddSender}
+                onRepairSender={handleRepairSender}
+                onTogglePause={handleTogglePause}
+                onRequestDeleteSender={handleRequestDeleteSender}
+                onSaveSettings={handleSaveSettings}
+                onCopied={showToast}
+              />
+            )}
 
-                {view === 'apps' && (
-                  <AppsView
-                    apps={apps}
-                    baseUrl={baseUrl}
-                    loading={loading}
-                    onCreate={handleOpenCreate}
-                    onEdit={(app) => {
-                      setEditingApp(app);
-                      setEditorOpen(true);
-                    }}
-                    onTest={(app) => {
-                      setTestAppId(app.id);
-                      navigate('test');
-                    }}
-                    onShowCurl={(app) =>
-                      setKeyModal({
-                        open: true,
-                        title: `Integration — ${app.name}`,
-                        appName: app.name,
-                        slug: app.slug,
-                        apiKey: null,
-                      })
-                    }
-                    onRotateKey={handleRotateKey}
-                    onDelete={handleDeleteApp}
-                    onCopied={showToast}
-                  />
-                )}
+            {view === 'apps' && (
+              <AppsView
+                apps={apps}
+                baseUrl={baseUrl}
+                loading={loading}
+                onCreate={handleOpenCreate}
+                onEdit={(app) => {
+                  setEditingApp(app);
+                  setEditorOpen(true);
+                }}
+                onTest={(app) => {
+                  setTestAppId(app.id);
+                  navigate('test');
+                }}
+                onManageKeys={(app) => setKeysModalAppId(app.id)}
+                onDelete={handleDeleteApp}
+                onCopied={showToast}
+              />
+            )}
 
-                {view === 'test' && (
-                  <TestConsoleView
-                    apps={apps}
-                    selectedAppId={testAppId}
-                    onSelectApp={setTestAppId}
-                    onCreateApp={handleOpenCreate}
-                    onActivityChanged={() => loadOverview(true)}
-                  />
-                )}
+            {view === 'test' && (
+              <TestConsoleView
+                apps={apps}
+                selectedAppId={testAppId}
+                onSelectApp={setTestAppId}
+                onCreateApp={handleOpenCreate}
+                onActivityChanged={() => loadOverview(true)}
+              />
+            )}
 
-                {view === 'docs' && (
-                  <DocsView apps={apps} baseUrl={baseUrl} onCopied={showToast} />
-                )}
-              </motion.div>
-            </AnimatePresence>
+            {view === 'docs' && (
+              <DocsView apps={apps} baseUrl={baseUrl} onCopied={showToast} />
+            )}
           </div>
         </main>
 
-        {/* Mobile Fixed Bottom Navigation Bar */}
+        {/* Simple Zero-Lag Mobile Bottom Bar */}
         <nav
           aria-label="Mobile navigation"
           className="z-20 grid shrink-0 grid-cols-5 border-t border-zinc-200/80 bg-white px-1.5 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] md:hidden"
@@ -808,33 +745,35 @@ export default function App() {
                 type="button"
                 onClick={() => navigate(item.id)}
                 className={cn(
-                  'relative flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[11px] font-medium transition-colors active:scale-95',
-                  active ? 'font-semibold text-emerald-700' : 'text-zinc-500'
+                  'flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[11px] font-medium transition-colors duration-100',
+                  active ? 'bg-emerald-50 font-semibold text-emerald-700' : 'text-zinc-500'
                 )}
               >
-                {active && (
-                  <motion.span
-                    layoutId="mobileActiveNav"
-                    transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-                    className="absolute inset-x-1 inset-y-0 rounded-xl bg-emerald-50"
-                    aria-hidden="true"
-                  />
-                )}
-                <Icon className="relative z-10 size-5" aria-hidden="true" />
-                <span className="relative z-10">{item.shortLabel}</span>
+                <Icon className="size-5" />
+                <span>{item.shortLabel}</span>
               </button>
             );
           })}
         </nav>
       </div>
 
-      {/* Modals */}
+      {/* Centered, Instant Dialogs (no lagging bottom-sheet popup) */}
       <AppEditorModal
         open={editorOpen}
         editingApp={editingApp}
         defaultTemplate={defaultTemplate}
         onClose={() => setEditorOpen(false)}
         onSubmit={handleSaveApp}
+      />
+
+      <ManageKeysModal
+        open={Boolean(keysModalApp)}
+        app={keysModalApp}
+        baseUrl={baseUrl}
+        onClose={() => setKeysModalAppId(null)}
+        onCreateKey={handleCreateAppKey}
+        onRevokeKey={handleRevokeAppKey}
+        onCopied={showToast}
       />
 
       <ApiKeyModal

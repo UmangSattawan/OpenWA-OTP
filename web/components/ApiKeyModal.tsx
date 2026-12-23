@@ -1,4 +1,3 @@
-import { motion } from 'motion/react';
 import { Copy, KeyRound } from 'lucide-react';
 import { Modal } from './Modal';
 import { buildCurlSnippets, copyToClipboard } from '../lib/utils';
@@ -54,15 +53,14 @@ export function ApiKeyModal({
               {apiKey || 'Stored hashed — rotate key to generate a new one'}
             </code>
             {apiKey && (
-              <motion.button
-                whileTap={{ scale: 0.96 }}
+              <button
                 type="button"
                 onClick={() => handleCopy(apiKey, 'Secret API key copied')}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-[12.5px] font-semibold text-white transition-colors hover:bg-emerald-700"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-[12.5px] font-semibold text-white transition-colors hover:bg-emerald-700 active:scale-95"
               >
                 <Copy className="size-3.5" />
                 Copy
-              </motion.button>
+              </button>
             )}
           </div>
         </div>
@@ -99,14 +97,13 @@ export function ApiKeyModal({
           </pre>
         </div>
 
-        <motion.button
-          whileTap={{ scale: 0.98 }}
+        <button
           type="button"
           onClick={onClose}
-          className="w-full rounded-lg border border-zinc-300 bg-white px-4 py-2 text-[13.5px] font-semibold text-zinc-800 transition-colors hover:bg-zinc-50"
+          className="w-full rounded-lg border border-zinc-300 bg-white px-4 py-2 text-[13.5px] font-semibold text-zinc-800 transition-colors hover:bg-zinc-50 active:scale-[0.98]"
         >
           Done
-        </motion.button>
+        </button>
       </div>
     </Modal>
   );

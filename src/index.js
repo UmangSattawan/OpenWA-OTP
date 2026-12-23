@@ -28,9 +28,11 @@ import {
   getAppById,
   getAppBySlug,
   findAppByApiKey,
-  verifyApiKeyHash,
+  verifyAppApiKey,
   createApp,
   updateApp,
+  createApiKeyForApp,
+  revokeApiKeyForApp,
   rotateApiKey,
   deleteApp,
   recordAppStat,
@@ -70,7 +72,7 @@ const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 
 if (isProductionMissingPassword()) {
-  console.warn('[SECURITY WARNING] NODE_ENV=production but ADMIN_PASSWORD is not set. Admin login is locked (503).');
+  console.warn('[SECURITY WARNING] NODE_ENV=production but ADMIN_PASSWORD is not set.');
 }
 
 const app = express();
@@ -351,8 +353,9 @@ app.post('/api/admin/auth/logout', (req, res) => {
 function authenticateAppSlug(req, res, next) {
   const providedKey = extractApiKey(req);
   const targetApp = getAppBySlug(req.params.slug);
+  const matchedKey = providedKey && targetApp ? verifyAppApiKey(targetApp, providedKey) : null;
 
-  if (!providedKey || !targetApp || !verifyApiKeyHash(providedKey, targetApp.apiKeyHash)) {
+  if (!matchedKey) {
     addLog({
       appId: targetApp?.id || null,
       appName: targetApp?.name || req.params.slug || 'Unknown',
@@ -367,6 +370,7 @@ function authenticateAppSlug(req, res, next) {
   }
 
   req.targetApp = targetApp;
+  req.matchedApiKey = matchedKey;
   return next();
 }
 
@@ -527,6 +531,38 @@ app.patch('/api/admin/apps/:id', requireAdminAuth, (req, res) => {
       detail: 'Updated settings or message template',
     });
     res.json({ ok: true, app: updated });
+  } catch (err) {
+    res.status(err.status || 400).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/apps/:id/keys', requireAdminAuth, (req, res) => {
+  try {
+    const result = createApiKeyForApp(req.params.id, req.body?.name);
+    addLog({
+      appId: result.app.id,
+      appName: result.app.name,
+      event: 'key_created',
+      status: 'ok',
+      detail: `Created key "${result.key.name}"`,
+    });
+    res.status(201).json({ ok: true, ...result });
+  } catch (err) {
+    res.status(err.status || 400).json({ ok: false, error: err.message });
+  }
+});
+
+app.delete('/api/admin/apps/:id/keys/:keyId', requireAdminAuth, (req, res) => {
+  try {
+    const result = revokeApiKeyForApp(req.params.id, req.params.keyId);
+    addLog({
+      appId: result.app.id,
+      appName: result.app.name,
+      event: 'key_revoked',
+      status: 'warn',
+      detail: `Revoked key "${result.removedKey.name}"`,
+    });
+    res.json({ ok: true, ...result });
   } catch (err) {
     res.status(err.status || 400).json({ ok: false, error: err.message });
   }

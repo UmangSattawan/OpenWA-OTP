@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { motion } from 'motion/react';
 import { Copy, Lock, ShieldAlert } from 'lucide-react';
 import { cn, copyToClipboard } from '../lib/utils';
 import type { OtpApp } from '../types';
@@ -218,20 +217,19 @@ export function DocsView({ apps, baseUrl, onCopied }: DocsViewProps) {
               ['node', 'Node.js'],
               ['python', 'Python'],
             ] as Array<[Lang, string]>).map(([id, label]) => (
-              <motion.button
+              <button
                 key={id}
-                whileTap={{ scale: 0.96 }}
                 type="button"
                 onClick={() => setLang(id)}
                 className={cn(
-                  'rounded-lg px-2.5 py-1 text-[12px] font-semibold transition-colors',
+                  'rounded-lg px-2.5 py-1 text-[12px] font-semibold transition-colors active:scale-95',
                   lang === id
                     ? 'bg-white text-zinc-900 shadow-2xs border border-zinc-200/70'
                     : 'text-zinc-500 hover:text-zinc-900'
                 )}
               >
                 {label}
-              </motion.button>
+              </button>
             ))}
           </div>
         </div>

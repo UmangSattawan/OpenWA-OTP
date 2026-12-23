@@ -1,5 +1,4 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { motion } from 'motion/react';
 import { Plus, Send, ShieldCheck } from 'lucide-react';
 import { WhatsAppPreview } from '../components/WhatsAppPreview';
 import { ApiError, apiRequest } from '../lib/api';
@@ -49,15 +48,14 @@ export function TestConsoleView({
         <p className="mt-1.5 max-w-sm text-[13.5px] text-zinc-500 text-pretty">
           Create a custom app first so you can test sending and verifying OTPs on WhatsApp.
         </p>
-        <motion.button
-          whileTap={{ scale: 0.97 }}
+        <button
           type="button"
           onClick={onCreateApp}
-          className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2.5 text-[13.5px] font-semibold text-white transition-colors hover:bg-emerald-700"
+          className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2.5 text-[13.5px] font-semibold text-white transition-colors hover:bg-emerald-700 active:scale-[0.98]"
         >
           <Plus className="size-4" aria-hidden="true" />
           Create First App
-        </motion.button>
+        </button>
       </div>
     );
   }
@@ -168,15 +166,14 @@ export function TestConsoleView({
             </span>
           </div>
 
-          <motion.button
-            whileTap={{ scale: 0.98 }}
+          <button
             type="submit"
             disabled={sending}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-[13.5px] font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-55"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-[13.5px] font-semibold text-white transition-colors hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-55"
           >
             <Send className="size-4" aria-hidden="true" />
             {sending ? 'Sending OTP…' : 'Send Test OTP'}
-          </motion.button>
+          </button>
 
           {sendMsg && (
             <p
@@ -213,15 +210,14 @@ export function TestConsoleView({
             />
           </div>
 
-          <motion.button
-            whileTap={{ scale: 0.98 }}
+          <button
             type="submit"
             disabled={verifying}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-300 bg-white px-4 py-2.5 text-[13.5px] font-semibold text-zinc-900 transition-colors hover:bg-zinc-50 disabled:opacity-55"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-300 bg-white px-4 py-2.5 text-[13.5px] font-semibold text-zinc-900 transition-colors hover:bg-zinc-50 active:scale-[0.98] disabled:opacity-55"
           >
             <ShieldCheck className="size-4 text-emerald-600" aria-hidden="true" />
             {verifying ? 'Verifying…' : 'Verify OTP'}
-          </motion.button>
+          </button>
 
           {verifyMsg && (
             <p

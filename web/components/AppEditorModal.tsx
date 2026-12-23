@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { motion } from 'motion/react';
 import { Modal } from './Modal';
 import { WhatsAppPreview } from './WhatsAppPreview';
 import { TEMPLATE_PRESETS, slugify } from '../lib/utils';
@@ -287,22 +286,20 @@ export function AppEditorModal({
           </p>
 
           <div className="mt-auto flex flex-col-reverse gap-2 border-t border-zinc-100 pt-4 sm:flex-row sm:justify-end">
-            <motion.button
-              whileTap={{ scale: 0.98 }}
+            <button
               type="button"
               onClick={onClose}
-              className="inline-flex items-center justify-center rounded-lg border border-zinc-300 bg-white px-4 py-2 text-[13.5px] font-semibold text-zinc-800 transition-colors hover:bg-zinc-50"
+              className="inline-flex items-center justify-center rounded-lg border border-zinc-300 bg-white px-4 py-2 text-[13.5px] font-semibold text-zinc-800 transition-colors hover:bg-zinc-50 active:scale-[0.98]"
             >
               Cancel
-            </motion.button>
-            <motion.button
-              whileTap={{ scale: 0.98 }}
+            </button>
+            <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center justify-center rounded-lg bg-emerald-600 px-4 py-2 text-[13.5px] font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
+              className="inline-flex items-center justify-center rounded-lg bg-emerald-600 px-4 py-2 text-[13.5px] font-semibold text-white transition-colors hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-50"
             >
               {saving ? 'Saving…' : editingApp ? 'Save Changes' : 'Create App & Key'}
-            </motion.button>
+            </button>
           </div>
         </div>
       </form>

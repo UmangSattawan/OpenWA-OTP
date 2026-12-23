@@ -138,6 +138,8 @@ export const EVENT_META: Record<string, { label: string; tone: 'ok' | 'warn' | '
   app_updated: { label: 'App Updated', tone: 'neutral' },
   app_deleted: { label: 'App Deleted', tone: 'warn' },
   key_rotated: { label: 'Key Rotated', tone: 'warn' },
+  key_created: { label: 'Key Created', tone: 'ok' },
+  key_revoked: { label: 'Key Revoked', tone: 'warn' },
   pairing_requested: { label: 'Pairing Code', tone: 'neutral' },
   sender_paused: { label: 'Paused', tone: 'warn' },
   sender_resumed: { label: 'Resumed', tone: 'ok' },

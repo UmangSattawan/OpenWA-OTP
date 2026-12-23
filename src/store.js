@@ -104,10 +104,35 @@ function normalizeSenderCounters(sender) {
   return changed;
 }
 
+function normalizeAppApiKeys(app) {
+  if (Array.isArray(app.apiKeys) && app.apiKeys.length > 0) {
+    return app.apiKeys;
+  }
+  if (app.apiKeyHash) {
+    return [
+      {
+        id: 'key_default',
+        name: 'Default Key',
+        keyHash: app.apiKeyHash,
+        keyPrefix: app.apiKeyPrefix || 'wa_live_••••••••',
+        createdAt: app.createdAt || new Date().toISOString(),
+        lastUsedAt: app.lastUsedAt || null,
+      },
+    ];
+  }
+  return [];
+}
+
 function hydrateDb(parsed) {
   const defaults = getDefaultSettings();
+  const apps = Array.isArray(parsed?.apps)
+    ? parsed.apps.map((app) => ({
+        ...app,
+        apiKeys: normalizeAppApiKeys(app),
+      }))
+    : [];
   return {
-    apps: Array.isArray(parsed?.apps) ? parsed.apps : [],
+    apps,
     senders: Array.isArray(parsed?.senders) ? parsed.senders : [],
     rotationState: {
       lastSenderId: parsed?.rotationState?.lastSenderId || null,
@@ -438,12 +463,24 @@ export function getLastUsedSenderId() {
 }
 
 // ---------- Apps ----------
+export function sanitizeApiKeyMeta(k) {
+  return {
+    id: k.id,
+    name: k.name,
+    keyPrefix: k.keyPrefix,
+    createdAt: k.createdAt,
+    lastUsedAt: k.lastUsedAt || null,
+  };
+}
+
 export function sanitizeApp(app) {
+  const keys = normalizeAppApiKeys(app);
   return {
     id: app.id,
     name: app.name,
     slug: app.slug,
-    apiKeyPrefix: app.apiKeyPrefix,
+    apiKeyPrefix: keys[0]?.keyPrefix || app.apiKeyPrefix || 'No keys',
+    apiKeys: keys.map(sanitizeApiKeyMeta),
     messageTemplate: app.messageTemplate,
     otpLength: app.otpLength,
     otpTtlSeconds: app.otpTtlSeconds,
@@ -469,11 +506,31 @@ export function getAppBySlug(slug) {
   return db.apps.find((a) => a.slug === normalized) || null;
 }
 
+export function verifyAppApiKey(app, providedKey) {
+  if (!app || !providedKey) return null;
+  const keys = normalizeAppApiKeys(app);
+  for (const k of keys) {
+    if (verifyApiKeyHash(providedKey, k.keyHash)) {
+      k.lastUsedAt = new Date().toISOString();
+      app.apiKeys = keys;
+      saveDb();
+      return sanitizeApiKeyMeta(k);
+    }
+  }
+  return null;
+}
+
 export function findAppByApiKey(apiKey) {
   if (!apiKey) return null;
   for (const app of db.apps) {
-    if (verifyApiKeyHash(apiKey, app.apiKeyHash)) {
-      return app;
+    const keys = normalizeAppApiKeys(app);
+    for (const k of keys) {
+      if (verifyApiKeyHash(apiKey, k.keyHash)) {
+        k.lastUsedAt = new Date().toISOString();
+        app.apiKeys = keys;
+        saveDb();
+        return app;
+      }
     }
   }
   return null;
@@ -522,6 +579,14 @@ export function createApp(input) {
   }
 
   const rawKey = generateApiKey();
+  const keyEntry = {
+    id: `key_${crypto.randomBytes(6).toString('hex')}`,
+    name: String(input?.keyName || 'Default Key').trim().slice(0, 40) || 'Default Key',
+    keyHash: hashApiKey(rawKey),
+    keyPrefix: maskApiKey(rawKey),
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+  };
   const config = normalizeAppConfig(input);
   const now = new Date().toISOString();
 
@@ -529,8 +594,9 @@ export function createApp(input) {
     id: crypto.randomUUID(),
     name,
     slug,
-    apiKeyHash: hashApiKey(rawKey),
-    apiKeyPrefix: maskApiKey(rawKey),
+    apiKeyHash: keyEntry.keyHash,
+    apiKeyPrefix: keyEntry.keyPrefix,
+    apiKeys: [keyEntry],
     ...config,
     stats: { sent: 0, verified: 0, failed: 0 },
     createdAt: now,
@@ -540,7 +606,7 @@ export function createApp(input) {
 
   db.apps.unshift(app);
   saveDb();
-  return { app: sanitizeApp(app), apiKey: rawKey };
+  return { app: sanitizeApp(app), apiKey: rawKey, key: sanitizeApiKeyMeta(keyEntry) };
 }
 
 export function updateApp(id, input) {
@@ -582,6 +648,62 @@ export function updateApp(id, input) {
   return sanitizeApp(app);
 }
 
+export function createApiKeyForApp(id, keyName) {
+  const app = getAppById(id);
+  if (!app) {
+    const err = new Error('App not found.');
+    err.status = 404;
+    throw err;
+  }
+  const keys = normalizeAppApiKeys(app);
+  if (keys.length >= 20) {
+    const err = new Error('Maximum 20 API keys allowed per app.');
+    err.status = 400;
+    throw err;
+  }
+
+  const rawKey = generateApiKey();
+  const cleanName = String(keyName || '').trim().slice(0, 40) || `Key ${keys.length + 1}`;
+  const entry = {
+    id: `key_${crypto.randomBytes(6).toString('hex')}`,
+    name: cleanName,
+    keyHash: hashApiKey(rawKey),
+    keyPrefix: maskApiKey(rawKey),
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+  };
+  keys.unshift(entry);
+  app.apiKeys = keys;
+  app.apiKeyHash = keys[0].keyHash;
+  app.apiKeyPrefix = keys[0].keyPrefix;
+  app.updatedAt = new Date().toISOString();
+  saveDb();
+  return { app: sanitizeApp(app), apiKey: rawKey, key: sanitizeApiKeyMeta(entry) };
+}
+
+export function revokeApiKeyForApp(id, keyId) {
+  const app = getAppById(id);
+  if (!app) {
+    const err = new Error('App not found.');
+    err.status = 404;
+    throw err;
+  }
+  const keys = normalizeAppApiKeys(app);
+  const idx = keys.findIndex((k) => k.id === keyId);
+  if (idx === -1) {
+    const err = new Error('API key not found.');
+    err.status = 404;
+    throw err;
+  }
+  const [removed] = keys.splice(idx, 1);
+  app.apiKeys = keys;
+  app.apiKeyHash = keys[0]?.keyHash || '';
+  app.apiKeyPrefix = keys[0]?.keyPrefix || 'No keys';
+  app.updatedAt = new Date().toISOString();
+  saveDb();
+  return { app: sanitizeApp(app), removedKey: sanitizeApiKeyMeta(removed) };
+}
+
 export function rotateApiKey(id) {
   const app = getAppById(id);
   if (!app) {
@@ -591,11 +713,20 @@ export function rotateApiKey(id) {
   }
 
   const rawKey = generateApiKey();
-  app.apiKeyHash = hashApiKey(rawKey);
-  app.apiKeyPrefix = maskApiKey(rawKey);
+  const entry = {
+    id: `key_${crypto.randomBytes(6).toString('hex')}`,
+    name: 'Default Key',
+    keyHash: hashApiKey(rawKey),
+    keyPrefix: maskApiKey(rawKey),
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+  };
+  app.apiKeys = [entry];
+  app.apiKeyHash = entry.keyHash;
+  app.apiKeyPrefix = entry.keyPrefix;
   app.updatedAt = new Date().toISOString();
   saveDb();
-  return { app: sanitizeApp(app), apiKey: rawKey };
+  return { app: sanitizeApp(app), apiKey: rawKey, key: sanitizeApiKeyMeta(entry) };
 }
 
 export function deleteApp(id) {

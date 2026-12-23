@@ -71,7 +71,8 @@ export function isAdminPasswordConfigured() {
 }
 
 export function isProductionMissingPassword() {
-  return IS_PRODUCTION && !isAdminPasswordConfigured();
+  // Admin login is now strictly opt-in: empty ADMIN_PASSWORD opens the dashboard directly.
+  return false;
 }
 
 export function verifyAdminPassword(candidate) {
@@ -176,13 +177,6 @@ export function clearSessionCookie(res) {
 }
 
 export function getAuthStatusForRequest(req) {
-  if (isProductionMissingPassword()) {
-    return {
-      required: true,
-      authenticated: false,
-      productionMissingPassword: true,
-    };
-  }
   if (!isAdminPasswordConfigured()) {
     return {
       required: false,
@@ -200,16 +194,7 @@ export function getAuthStatusForRequest(req) {
 }
 
 export function requireAdminAuth(req, res, next) {
-  if (isProductionMissingPassword()) {
-    return res.status(503).json({
-      ok: false,
-      authRequired: true,
-      productionMissingPassword: true,
-      error: 'Server misconfigured: ADMIN_PASSWORD must be set in production.',
-    });
-  }
-
-  // In local dev with no ADMIN_PASSWORD, allow access seamlessly
+  // When ADMIN_PASSWORD is not set, allow direct dashboard access for easy setup
   if (!isAdminPasswordConfigured()) {
     return next();
   }

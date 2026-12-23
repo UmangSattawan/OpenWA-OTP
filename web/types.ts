@@ -17,11 +17,20 @@ export interface AppStats {
   failed: number;
 }
 
+export interface AppApiKey {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
 export interface OtpApp {
   id: string;
   name: string;
   slug: string;
   apiKeyPrefix: string;
+  apiKeys: AppApiKey[];
   messageTemplate: string;
   otpLength: 4 | 6;
   otpTtlSeconds: number;
